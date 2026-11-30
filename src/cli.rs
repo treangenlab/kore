@@ -105,6 +105,9 @@ pub struct BuildArgs {
     #[clap(long="skani-ani", conflicts_with = "species_table", hide = true, help="Existing skani triangle --sparse output to cluster from (one species only)")]
     pub skani_ani: Option<String>,
 
+    #[clap(long="prefer", hide = true, help="Genomes to sample first in each ANI cluster (one path per line, optional tab + priority, lower first)")]
+    pub prefer: Option<String>,
+
     //LCB FILTERS
     #[clap(long="min-length", default_value_t = DEFAULT_MIN_LCB_LENGTH, help_heading="LCB FILTERS", help="Minimum LCB length (bp)")]
     pub min_length: usize,

@@ -257,7 +257,7 @@ fn clusters_at(heights: &[f32], n: usize, ani: f64) -> usize {
 //are close relatives). Returns the ordered genomes with each one's cluster, and the number of clusters at each
 //REPORT_CLUSTER_ANI cut.
 pub fn cluster_order(genomes: &[String], cluster_ani: f64, skani_ani: Option<&Path>, out_dir: &Path, skani_dir: &Path,
-                     threads: usize, seed: u64, by_tree: bool) -> (Vec<(String, usize)>, Vec<(f64, usize)>) {
+                     threads: usize, seed: u64, by_tree: bool, prefer: &HashMap<String, f64>) -> (Vec<(String, usize)>, Vec<(f64, usize)>) {
     let ani = ani_source(genomes, skani_ani, out_dir, skani_dir, threads);
     let n = genomes.len();
     let (labels, leaf_order, heights) = upgma_clusters(distance_matrix(&ani, genomes), n, (100.0 - cluster_ani) as f32 + 1e-6);
@@ -270,6 +270,12 @@ pub fn cluster_order(genomes: &[String], cluster_ani: f64, skani_ani: Option<&Pa
     let mut rng = StdRng::seed_from_u64(seed);
     for c in clusters.iter_mut() {
         c.shuffle(&mut rng);
+        //preferred genomes (--prefer) first, by priority (lower first; unlisted last); seeded order kept among
+        //equal priorities (stable sort)
+        if !prefer.is_empty() {
+            let pr = |i: usize| prefer.get(&genomes[i]).copied().unwrap_or(f64::INFINITY);
+            c.sort_by(|&a, &b| pr(a).total_cmp(&pr(b)));
+        }
     }
     if by_tree {
         //each cluster's position = its first leaf in the dendrogram

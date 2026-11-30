@@ -39,6 +39,27 @@ fn check_args(args: &BuildArgs) {
     if let Some(p) = &args.skani_ani {
         if !Path::new(p).is_file() { fail(&format!("--skani-ani file {} does not exist", p)); }
     }
+    if let Some(p) = &args.prefer {
+        if !Path::new(p).is_file() { fail(&format!("--prefer file {} does not exist", p)); }
+    }
+}
+
+//genomes listed in --prefer with their priority (lower first; a line without one gets 0); empty when not given
+fn preferred(args: &BuildArgs) -> HashMap<String, f64> {
+    let Some(p) = &args.prefer else { return HashMap::new() };
+    let text = fs::read_to_string(p).unwrap_or_else(|e| {
+        error!("Unable to read {}: {}", p, e);
+        std::process::exit(1);
+    });
+    text.lines().filter(|l| !l.trim().is_empty()).map(|l| {
+        let mut f = l.trim().split('\t');
+        let g = f.next().unwrap().to_string();
+        let pr = f.next().map(|v| v.trim().parse::<f64>().unwrap_or_else(|_| {
+            error!("--prefer {}: priority '{}' of {} is not a number", p, v, g);
+            std::process::exit(1);
+        })).unwrap_or(0.0);
+        (g, pr)
+    }).collect()
 }
 
 fn check_tools(args: &BuildArgs) {
@@ -65,7 +86,8 @@ fn order_genomes(genomes: Vec<String>, args: &BuildArgs, out_dir: &Path, skani_d
     match args.sampling {
         Sampling::Cluster => {
             let (ordered, counts) = cluster_order(&genomes, args.cluster_ani, args.skani_ani.as_deref().map(Path::new), out_dir,
-                                                  skani_dir, args.threads, args.seed, args.replicate_grouping == Grouping::Clade);
+                                                  skani_dir, args.threads, args.seed, args.replicate_grouping == Grouping::Clade,
+                                                  &preferred(args));
             (ordered.into_iter().map(|(g, c)| (g, Some(c))).collect(), counts)
         }
         Sampling::Random => (shuffle_genomes(genomes, args.seed).into_iter().map(|g| (g, None)).collect(), Vec::new()),
@@ -482,6 +504,7 @@ fn species_command(args: &BuildArgs, dir: &Path, threads: usize) -> Command {
         .arg("--min-length").arg(args.min_length.to_string()).arg("--max-diversity").arg(args.max_diversity.to_string())
         .arg("--replicate-identity").arg(args.replicate_identity.to_string());
     if let Some(s) = &args.skani_ani { c.arg("--skani-ani").arg(s); }
+    if let Some(p) = &args.prefer { c.arg("--prefer").arg(p); }
     if args.keep_intermediate { c.arg("--keep-intermediate"); }
     if args.debug { c.arg("--debug"); }
     if args.verbose { c.arg("--verbose"); }
