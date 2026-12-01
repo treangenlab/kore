@@ -15,6 +15,7 @@ pub mod cluster;
 pub mod estimate;
 pub mod lcb;
 pub mod replicates;
+pub mod sketch;
 pub mod util;
 
 fn main() {

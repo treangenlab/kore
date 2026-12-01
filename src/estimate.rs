@@ -56,10 +56,6 @@ fn check_args(args: &EstimateArgs) -> (Vec<String>, Target) {
         error!("Not a kore db (no {} in {})", DB_SPECIES, db.display());
         std::process::exit(1);
     }
-    if !crate::aggregate::index_path(&db).exists() {
-        error!("kore db index missing ({} in {})", AGGREGATE_INDEX, db.display());
-        std::process::exit(1);
-    }
     //one species per genome: from the table, or --species for all of them
     let given: Option<Vec<String>> = match (&table, &args.species) {
         (Some(rows), _) => Some(rows.iter().map(|(_, s)| crate::taxonomy::slug(s)).collect()),
@@ -112,6 +108,11 @@ pub struct Hit {
 
 //alignments of an LCB to the genome passing the identity/length filters
 pub fn map_lcb(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<Hit> {
+    map_lcb_full(aligner, lcb).into_iter().map(|x| x.0).collect()
+}
+
+//map_lcb with each hit's alignment block length and matching bases (sketch-screen contig assignment)
+pub fn map_lcb_full(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<(Hit, usize, usize)> {
     let mappings = aligner.map(&lcb.seq, false, false, None, None, None).unwrap_or_else(|e| {
         error!("minimap2 failed to map {}: {}", lcb.id(), e);
         std::process::exit(1);
@@ -119,21 +120,21 @@ pub fn map_lcb(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<Hit> {
 
     mappings.iter()
         .filter(|m| m.block_len >= MIN_ALN_LEN && 100.0 * m.match_len as f64 / m.block_len as f64 >= MIN_ALN_IDENTITY)
-        .map(|m| Hit {
+        .map(|m| (Hit {
             contig: m.target_name.as_ref().map_or(String::new(), |n| n.to_string()),
             start: m.target_start as usize + 1,
             end: m.target_end as usize,
             lcb_start: m.query_start as usize + 1,
             lcb_end: m.query_end as usize,
             identity: 100.0 * m.match_len as f64 / m.block_len as f64,
-        })
+        }, m.block_len as usize, m.match_len as usize))
         .collect()
 }
 
 //hits for each LCB in the core, in core order
 pub fn map_genome(genome: &str, core: &[FastaRecord], threads: usize) -> Vec<Vec<Hit>> {
     let aligner = build_aligner(genome, threads);
-    core.iter().map(|lcb| map_lcb(&aligner, lcb)).collect()
+    crate::util::par_map(core, threads, |lcb| map_lcb(&aligner, lcb))
 }
 
 //percent of core bp covered by the hits
@@ -276,7 +277,7 @@ pub fn estimate(args: EstimateArgs) {
         .filter_map(|l| l.split_once('\t').and_then(|(k, v)| v.parse().ok().map(|v| (k.to_string(), v)))).collect();
     let size = |k: &str| info.get(k).copied().unwrap_or(f64::NAN);
     let sizes = (size("genome_size"), size("genome_size_min"), size("genome_size_max"));
-    let results = crate::contam::run_all(&genomes, args.threads,
+    let results = crate::contam::run_all(&genomes, args.threads, args.parallel,
         |g, t| Some(crate::contam::analyse_single(&core, &bars, &name, source, sizes, div_ref, g, t)));
     crate::contam::write_report(&results, &out, args.alignments);
 }
