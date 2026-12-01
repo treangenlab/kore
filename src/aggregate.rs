@@ -1,7 +1,8 @@
 //Aggregate step of kore build: every species core in <db>/cores/ combined into the kore db used by kore estimate.
 //
 //  <db>/aggregate.fasta   every core's LCBs, renamed <species>|<lcb>
-//  <db>/aggregate.mmi     minimap2 (asm20) index of aggregate.fasta (species detection, contamination)
+//  <db>/aggregate.mmi     minimap2 (asm20) index of aggregate.fasta (used to build the masks below)
+//  <db>/cores.sketch      FracMinHash sketch of every core (sketch.rs): kore estimate's candidate species screen
 //  <db>/species.tsv       one row per species: GTDB lineage, mask group (family), core size, genome size, masks
 //  <db>/masks/<sp>.tsv    (lcb, start, end): the parts of its relatives' cores that species <sp>'s own build genomes
 //                         carry at >= MASK_IDENTITY. Relatives = other species of the same GTDB family. Built the way
@@ -48,12 +49,6 @@ pub struct DbSpecies {
 pub fn core_path(db: &Path, species: &str) -> PathBuf {
     let p = db.join(DB_CORES_DIR).join(species).join(CORE_FASTA);
     if p.exists() { p } else { db.join(DB_CORES_DIR).join(format!("{}.fasta", species)) }
-}
-
-//aggregate index of a db (older dbs: panel.mmi)
-pub fn index_path(db: &Path) -> PathBuf {
-    let p = db.join(AGGREGATE_INDEX);
-    if p.exists() { p } else { db.join("panel.mmi") }
 }
 
 //minimap2 -c -x asm20 --secondary=yes -p AGGREGATE_SECONDARY_RATIO -N AGGREGATE_MAX_SECONDARY -m 30 -s 40
@@ -484,4 +479,13 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
         }
     }
     info!("Wrote {}, {}/ to {}", DB_SPECIES, DB_MASKS_DIR, db.display());
+
+    //the sketch kore estimate screens assemblies with (in species.tsv order, so after it)
+    let species = read_species(db);
+    let sketch = crate::sketch::Sketch::build(db, &species, threads);
+    sketch.write(&db.join(SKETCH_FILE), &species).unwrap_or_else(|e| {
+        error!("Unable to write {}: {}", db.join(SKETCH_FILE).display(), e);
+        std::process::exit(1);
+    });
+    info!("Wrote {} ({} hashes)", SKETCH_FILE, sketch.hashes.len());
 }

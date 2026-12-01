@@ -2,14 +2,15 @@
 //completeness and same-species redundancy against one core (--species / --core: analyse_single).
 //
 //Per assembly, whole db:
-// 1. Every contig is mapped to all cores in the kore db (the aggregate) (secondaries kept, so every species' match is seen).
-// 2. Species: candidates are the species whose cores the aggregate scan covers most (fraction of core bp at >=
-//    SPECIES_IDENTITY). Each candidate's core is then mapped onto the assembly in kore's usual direction; among candidates
-//    passing the species check, the species is the one with the highest match percent (share of found LCBs passing their
-//    calibrated identity bars), then the most identical found LCBs. Without a confident match (>= SPECIES_CONFIDENT_MATCH),
-//    up to SPECIES_GENUS_CANDIDATES more species of the candidates' genera are verified too: the aggregate scan alone is
-//    biased (minimap2 drops secondary hits scoring < 20 % of the best, so a species with short LCBs, such as E. coli, can
-//    lose to a sister species with long LCBs over the same sequence).
+// 1. Screen: the assembly is sketched (sketch.rs, FracMinHash) and the SKETCH_CANDIDATES species whose cores share the
+//    largest fraction of their sketch with it are the candidates (plus the species given with --species). Each
+//    candidate's core is mapped onto the assembly's own minimap2 index (kore's usual direction, second copies kept); each
+//    species is mapped on its own, so no species' alignment is dropped for scoring below another species' (an index of
+//    every core would keep a secondary hit only above a fraction of the best one). These alignments serve every step below.
+// 2. Species: the candidates whose cores those alignments cover most (fraction of core bp at >= SPECIES_IDENTITY) are
+//    verified; among candidates passing the species check, the species is the one with the highest match percent (share
+//    of found LCBs passing their calibrated identity bars), then the most identical found LCBs. Without a confident match
+//    (>= SPECIES_CONFIDENT_MATCH), up to SPECIES_GENUS_CANDIDATES more species of the candidates' genera are verified too.
 // 3. Contig assignment, target first: a contig whose alignments to the target core mostly meet the target's calibrated
 //    per-LCB bars belongs to the target; any other contig goes to the species whose core it matches at the highest
 //    bp-weighted identity over >= CONTIG_MIN_ALIGNED aligned bp (the target species competes too). A contig therefore counts
@@ -40,7 +41,7 @@
 //    found LCBs pass their calibrated identity bar), every estimate is reported as NA with a warning.
 use crate::cli::*;
 use crate::consts::*;
-use crate::estimate::{Hit, SpeciesMatch, best_lcb_identities, build_aligner, create_tsv, genome_name, map_genome, map_lcb,
+use crate::estimate::{Hit, SpeciesMatch, best_lcb_identities, build_aligner, create_tsv, genome_name, map_genome, map_lcb, map_lcb_full,
                       nucleotide_completeness, species_match, calibration, divergence_reference};
 use crate::aggregate::*;
 use crate::util::*;
@@ -171,11 +172,13 @@ fn subtract(iv: &[(usize, usize)], mask: &[(usize, usize)]) -> usize {
     total
 }
 
+const CORE_CACHE: usize = 600; //cores kept in memory (~2.5 MB each)
+
 struct Db {
     dir: PathBuf,
     species: Vec<DbSpecies>,
     index: HashMap<String, usize>,
-    aligner: minimap2::Aligner<minimap2::Built>,
+    sketch: crate::sketch::Sketch,
     cores: Mutex<HashMap<usize, Arc<Vec<FastaRecord>>>>,
     cal: Mutex<HashMap<usize, Arc<(Vec<f64>, Vec<Option<f64>>)>>>,
     divref: Mutex<HashMap<usize, Option<f64>>>,
@@ -185,6 +188,9 @@ struct Db {
 impl Db {
     fn core(&self, sp: usize) -> Arc<Vec<FastaRecord>> {
         let mut c = self.cores.lock().unwrap();
+        if c.len() >= CORE_CACHE && !c.contains_key(&sp) {
+            c.clear(); //bounded memory over many species (sketch screen: ~25 candidate cores per assembly)
+        }
         c.entry(sp).or_insert_with(|| Arc::new(read_fasta(
             &core_path(&self.dir, &self.species[sp].name)))).clone()
     }
@@ -211,7 +217,34 @@ impl Db {
 fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Option<usize>) -> Option<Result> {
     let contigs = read_fasta(Path::new(genome));
     let assembly_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
-    let hits = map_to_aggregate(&db.aligner, &contigs, &db.index);
+    let genome_aligner = build_aligner(genome, threads);
+    //each candidate core mapped onto the assembly once; its hits serve both the contig scan and, for verified
+    //candidates, the core -> assembly verification
+    let mut core_hits: HashMap<usize, Vec<Vec<Hit>>> = HashMap::new();
+    //candidate species from the sketch (plus the given species); each candidate core mapped onto the assembly
+    let mut cand: Vec<usize> = db.sketch.screen(&contigs, SKETCH_CANDIDATES).into_iter().map(|c| c.0).collect();
+    if let Some(g) = given {
+        if !cand.contains(&g) {
+            cand.push(g);
+        }
+    }
+    debug!("{}: sketch candidates {}", genome_name(genome),
+           cand.iter().map(|&c| db.species[c].name.as_str()).collect::<Vec<_>>().join(","));
+    let contig_idx: HashMap<&str, usize> = contigs.iter().enumerate().map(|(i, c)| (c.id(), i)).collect();
+    let mut hits = Vec::new();
+    for &c in &cand {
+        let core_c = db.core(c);
+        let full = par_map(&core_c, threads, |l| map_lcb_full(&genome_aligner, l));
+        for (l, lh) in core_c.iter().zip(&full) {
+            for (h, block, matches) in lh {
+                if let Some(&ci) = contig_idx.get(h.contig.as_str()) {
+                    hits.push(AggregateHit { contig: ci, species: c, lcb: format!("{}{}{}", db.species[c].name, DB_SEP, l.id()),
+                        lcb_start: h.lcb_start, lcb_end: h.lcb_end, block: *block, matches: *matches });
+                }
+            }
+        }
+        core_hits.insert(c, full.into_iter().map(|lh| lh.into_iter().map(|x| x.0).collect()).collect());
+    }
 
     //species coverage at >= SPECIES_IDENTITY
     let mut by_lcb: HashMap<(usize, &str), Vec<(usize, usize)>> = HashMap::new();
@@ -261,12 +294,15 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
     //LCB length (an ANI over the core). Measured on found LCBs only, so incompleteness does not matter. Identity alone
     //favoured sisters whose core is the conserved backbone of the genus (e.g. S. enterica over S. diarizonae); identity
     //relative to each species' own median identity favoured diverse species.
-    let genome_aligner = build_aligner(genome, threads);
     struct Cand { sp: usize, identity: f64, covered: f64, m: SpeciesMatch, hits: Vec<Vec<Hit>>, on: HashMap<String, Vec<(usize, usize)>> }
     let verify = |c: usize| -> Cand {
         let core_c = db.core(c);
         let cal = db.cal(c);
-        let hits_c: Vec<Vec<Hit>> = core_c.iter().map(|l| map_lcb(&genome_aligner, l)).collect();
+        let hits_c: Vec<Vec<Hit>> = match core_hits.get(&c) {
+            Some(h) => h.iter().map(|lh| lh.iter().map(|x| Hit { contig: x.contig.clone(), start: x.start, end: x.end,
+                lcb_start: x.lcb_start, lcb_end: x.lcb_end, identity: x.identity }).collect()).collect(),
+            None => par_map(&core_c, threads, |l| map_lcb(&genome_aligner, l)),
+        };
         let (mut num, mut den) = (0.0, 0.0);
         for (lcb, id) in core_c.iter().zip(best_lcb_identities(&core_c, &hits_c)) {
             if let Some(id) = id {
@@ -462,9 +498,10 @@ pub fn analyse_single(core: &Arc<Vec<FastaRecord>>, bars: &[f64], species: &str,
 }
 
 //runs f on every genome, n at a time with the threads split between them, keeping input order
-pub fn run_all<F>(genomes: &[String], threads: usize, f: F) -> Vec<Result>
+//genomes in parallel: --parallel (default: one per thread), each with threads / parallel threads
+pub fn run_all<F>(genomes: &[String], threads: usize, parallel: Option<usize>, f: F) -> Vec<Result>
 where F: Fn(&str, usize) -> Option<Result> + Sync {
-    let n_parallel = genomes.len().min(threads).max(1);
+    let n_parallel = genomes.len().min(parallel.unwrap_or(threads).min(threads)).max(1);
     let threads_per = (threads / n_parallel).max(1);
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result>>> = Mutex::new((0..genomes.len()).map(|_| None).collect());
@@ -594,8 +631,7 @@ pub fn estimate_db(args: &EstimateArgs, genomes: &[String], db: &Path, given: Op
     let index: HashMap<String, usize> = species.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
     info!("kore v{} estimating completeness and contamination for {} genome(s) with the kore db ({} species)",
           KORE_VERSION, genomes.len(), species.len());
-    let aligner = aggregate_aligner(&index_path(db), args.threads);
-    info!("Loaded {}", index_path(db).display());
+    let sketch = crate::sketch::Sketch::load_or_build(&db.join(SKETCH_FILE), db, &species, args.threads);
     //genome path -> given species index (a path listed twice must name the same species)
     let mut given_of: HashMap<&str, usize> = HashMap::new();
     if let Some(given) = given {
@@ -618,8 +654,8 @@ pub fn estimate_db(args: &EstimateArgs, genomes: &[String], db: &Path, given: Op
             info!("Species given for every genome: {} species (no species detection)", names.len());
         }
     }
-    let kdb = Db { dir: db.to_path_buf(), species, index, aligner, cores: Mutex::new(HashMap::new()), cal: Mutex::new(HashMap::new()), divref: Mutex::new(HashMap::new()), masks: Mutex::new(HashMap::new()) };
-    let results = run_all(genomes, args.threads, |g, t| analyse(&kdb, g, t, args, given_of.get(g).copied()));
+    let kdb = Db { dir: db.to_path_buf(), species, index, sketch, cores: Mutex::new(HashMap::new()), cal: Mutex::new(HashMap::new()), divref: Mutex::new(HashMap::new()), masks: Mutex::new(HashMap::new()) };
+    let results = run_all(genomes, args.threads, args.parallel, |g, t| analyse(&kdb, g, t, args, given_of.get(g).copied()));
     write_report(&results, Path::new(&args.output), args.alignments);
 }
 

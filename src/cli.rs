@@ -199,6 +199,10 @@ pub struct EstimateArgs {
     #[clap(short, long="threads", default_value_t=DEFAULT_THREADS, help="Number of threads")]
     pub threads: usize,
 
+    #[clap(long="parallel", help="Assemblies processed at once (default: one per thread); each gets threads / parallel \
+           threads. Fewer at once uses less memory")]
+    pub parallel: Option<usize>,
+
     //Debug mode
     #[clap(long = "debug", help = "Debug output")]
     pub debug: bool,
