@@ -85,7 +85,9 @@ pub const MIN_ALN_LEN: i32 = 100; //min alignment block length to count
 pub const SKETCH_FILE: &str = "cores.sketch";
 pub const SKETCH_K: usize = 31;
 pub const SKETCH_SCALE: u64 = 200; //keeps ~1 in this many k-mers
-pub const SKETCH_CANDIDATES: usize = 25; //species whose cores are aligned per assembly
+pub const SKETCH_CANDIDATES: usize = 25; //candidate species per assembly, at most (species + contaminant candidates)
+pub const SKETCH_SPECIES_CANDIDATES: usize = 3; //best by containment: mapped onto the whole assembly, the species is one of them
+pub const SKETCH_CONTAMINANT_CONTAINMENT: f64 = 0.001; //min reassigned containment of a contaminant candidate
 pub const SKETCH_MIN_SHARED: u32 = 2; //min shared k-mers for a candidate
 
 //SPECIES MATCH: is the assembly the species? (otherwise estimates are NA)

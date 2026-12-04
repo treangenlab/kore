@@ -2,11 +2,19 @@
 //completeness and same-species redundancy against one core (--species / --core: analyse_single).
 //
 //Per assembly, whole db:
-// 1. Screen: the assembly is sketched (sketch.rs, FracMinHash) and the SKETCH_CANDIDATES species whose cores share the
-//    largest fraction of their sketch with it are the candidates (plus the species given with --species). Each
-//    candidate's core is mapped onto the assembly's own minimap2 index (kore's usual direction, second copies kept); each
-//    species is mapped on its own, so no species' alignment is dropped for scoring below another species' (an index of
-//    every core would keep a secondary hit only above a fraction of the best one). These alignments serve every step below.
+// 1. Screen: the assembly is sketched (sketch.rs, FracMinHash), and from the sketch alone:
+//    - species candidates: the SKETCH_SPECIES_CANDIDATES species whose cores share the largest fraction of their sketch
+//      with it (containment), plus the species given with --species;
+//    - contaminant candidates: the other species by reassigned containment (each assembly hash kept only by the species
+//      of highest containment having it, as sylph: the target's relatives lose the hashes they share with it, a
+//      contaminant keeps its own), those >= SKETCH_CONTAMINANT_CONTAINMENT, at most SKETCH_CANDIDATES in all.
+//    The species candidates' cores are mapped onto the assembly's own minimap2 index (kore's usual direction, second
+//    copies kept); each species is mapped on its own, so no species' alignment is dropped for scoring below another
+//    species' (an index of every core would keep a secondary hit only above a fraction of the best one). The species is
+//    chosen among them (2). The contaminant candidates' cores are then mapped only onto the contigs the target does not
+//    explain (3): they could win no other contig, so the result is that of mapping them onto the whole assembly, at a
+//    fraction of the cost. Without a species match among the species candidates, the contaminant candidates are mapped
+//    onto the whole assembly too and the species is chosen among all. These alignments serve every step below.
 // 2. Species: the candidates whose cores those alignments cover most (fraction of core bp at >= SPECIES_IDENTITY) are
 //    verified; among candidates passing the species check, the species is the one with the highest match percent (share
 //    of found LCBs passing their calibrated identity bars), then the most identical found LCBs. Without a confident match
@@ -54,6 +62,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+
+use minimap2::{Aligner, Built};
 
 pub struct Foreign {
     pub species: String,
@@ -213,42 +223,67 @@ impl Db {
     }
 }
 
-//given: the species (--species), the only candidate; otherwise the species is detected
-fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Option<usize>) -> Option<Result> {
-    let contigs = read_fasta(Path::new(genome));
-    let assembly_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
-    let genome_aligner = build_aligner(genome, threads);
-    //each candidate core mapped onto the assembly once; its hits serve both the contig scan and, for verified
-    //candidates, the core -> assembly verification
-    let mut core_hits: HashMap<usize, Vec<Vec<Hit>>> = HashMap::new();
-    //candidate species from the sketch (plus the given species); each candidate core mapped onto the assembly
-    let mut cand: Vec<usize> = db.sketch.screen(&contigs, SKETCH_CANDIDATES).into_iter().map(|c| c.0).collect();
-    if let Some(g) = given {
-        if !cand.contains(&g) {
-            cand.push(g);
-        }
-    }
-    debug!("{}: sketch candidates {}", genome_name(genome),
-           cand.iter().map(|&c| db.species[c].name.as_str()).collect::<Vec<_>>().join(","));
-    let contig_idx: HashMap<&str, usize> = contigs.iter().enumerate().map(|(i, c)| (c.id(), i)).collect();
-    let mut hits = Vec::new();
-    for &c in &cand {
-        let core_c = db.core(c);
-        let full = par_map(&core_c, threads, |l| map_lcb_full(&genome_aligner, l));
-        for (l, lh) in core_c.iter().zip(&full) {
-            for (h, block, matches) in lh {
-                if let Some(&ci) = contig_idx.get(h.contig.as_str()) {
-                    hits.push(AggregateHit { contig: ci, species: c, lcb: format!("{}{}{}", db.species[c].name, DB_SEP, l.id()),
-                        lcb_start: h.lcb_start, lcb_end: h.lcb_end, block: *block, matches: *matches });
+//candidate cores mapped onto (part of) the assembly: per-contig hits of every mapped species (contig scan, assignment) and
+//per-LCB hits of species mapped onto the whole assembly (verification, completeness)
+struct Scan {
+    hits: Vec<AggregateHit>,
+    core_hits: HashMap<usize, Vec<Vec<Hit>>>,
+}
+
+impl Scan {
+    //map each species' core with the aligner; whole: the aligner indexes the whole assembly (its per-LCB hits are kept)
+    fn add(&mut self, db: &Db, species: &[usize], aligner: &Aligner<Built>, contig_idx: &HashMap<&str, usize>, threads: usize, whole: bool) {
+        for &c in species {
+            let core_c = db.core(c);
+            let full = par_map(&core_c, threads, |l| map_lcb_full(aligner, l));
+            for (l, lh) in core_c.iter().zip(&full) {
+                for (h, block, matches) in lh {
+                    if let Some(&ci) = contig_idx.get(h.contig.as_str()) {
+                        self.hits.push(AggregateHit { contig: ci, species: c, lcb: format!("{}{}{}", db.species[c].name, DB_SEP, l.id()),
+                            lcb_start: h.lcb_start, lcb_end: h.lcb_end, block: *block, matches: *matches });
+                    }
                 }
             }
+            if whole {
+                self.core_hits.insert(c, full.into_iter().map(|lh| lh.into_iter().map(|x| x.0).collect()).collect());
+            }
         }
-        core_hits.insert(c, full.into_iter().map(|lh| lh.into_iter().map(|x| x.0).collect()).collect());
     }
+}
 
+//the species call from the scan: None when no core aligns at >= SPECIES_IDENTITY (and no species is given)
+struct Pick {
+    target: usize,
+    target_match: SpeciesMatch,
+    coverage: f64,
+    hits: Vec<Vec<Hit>>,
+}
+
+//(species candidates, contaminant candidates) from the sketch (header, step 1)
+fn candidates(db: &Db, contigs: &[FastaRecord], given: Option<usize>, genome: &str) -> (Vec<usize>, Vec<usize>) {
+    let matches = db.sketch.matches(contigs);
+    let screened = db.sketch.screen(&matches, SKETCH_SPECIES_CANDIDATES);
+    let mut species: Vec<usize> = screened.iter().map(|c| c.0).collect();
+    if let Some(g) = given {
+        if !species.contains(&g) {
+            species.push(g);
+        }
+    }
+    let reassigned = db.sketch.reassigned(&matches);
+    let contaminants: Vec<usize> = reassigned.iter().filter(|c| c.1 >= SKETCH_CONTAMINANT_CONTAINMENT && !species.contains(&c.0))
+        .map(|c| c.0).take(SKETCH_CANDIDATES.saturating_sub(species.len())).collect();
+    debug!("{}: species candidates {} | contaminant candidates {}", genome_name(genome),
+           screened.iter().map(|c| format!("{}={:.4}", db.species[c.0].name, c.2)).collect::<Vec<_>>().join(","),
+           reassigned.iter().filter(|c| contaminants.contains(&c.0)).map(|c| format!("{}={:.4}", db.species[c.0].name, c.1))
+               .collect::<Vec<_>>().join(","));
+    (species, contaminants)
+}
+
+//species choice from the scan (header, step 2)
+fn pick_species(db: &Db, genome: &str, threads: usize, given: Option<usize>, scan: &Scan, aligner: &Aligner<Built>) -> Option<Pick> {
     //species coverage at >= SPECIES_IDENTITY
     let mut by_lcb: HashMap<(usize, &str), Vec<(usize, usize)>> = HashMap::new();
-    for h in hits.iter().filter(|h| h.identity() >= SPECIES_IDENTITY) {
+    for h in scan.hits.iter().filter(|h| h.identity() >= SPECIES_IDENTITY) {
         by_lcb.entry((h.species, h.lcb.as_str())).or_default().push((h.lcb_start, h.lcb_end));
     }
     let mut covered = vec![0usize; db.species.len()];
@@ -258,16 +293,8 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
     let coverage = |sp: usize| 100.0 * covered[sp] as f64 / db.species[sp].core_bp.max(1) as f64;
     let mut order: Vec<usize> = (0..db.species.len()).filter(|&s| covered[s] > 0).collect();
     order.sort_by(|&a, &b| coverage(b).total_cmp(&coverage(a)));
-    let source = if given.is_some() { "given" } else { "detected" };
     if order.is_empty() && given.is_none() {
-        warn!("{}: does not match any species in the kore db (no core aligned at >= {}% identity); estimates reported as {}",
-              genome_name(genome), SPECIES_IDENTITY, NO_MATCH);
-        return Some(Result {
-            genome: genome_name(genome), species: "none".into(), species_source: "detected", species_coverage: 0.0,
-            species_match: SpeciesMatch { found: 0, percent: 0.0 }, foreign_assessed: true, completeness: 0.0,
-            redundancy: 0.0, second_copy_identity: None, foreign: Vec::new(), lcbs_found: 0, divergence: None,
-            assembly_bp, genome_size: f64::NAN, genome_size_min: f64::NAN, divergence_ref: None, genome_size_max: f64::NAN, core: Arc::new(Vec::new()), hits: Vec::new(),
-        });
+        return None;
     }
     //(candidates, sister species of the best-covered one verified only without a confident match among the candidates)
     let (candidates, extra): (Vec<usize>, Vec<usize>) = match given {
@@ -298,10 +325,10 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
     let verify = |c: usize| -> Cand {
         let core_c = db.core(c);
         let cal = db.cal(c);
-        let hits_c: Vec<Vec<Hit>> = match core_hits.get(&c) {
+        let hits_c: Vec<Vec<Hit>> = match scan.core_hits.get(&c) {
             Some(h) => h.iter().map(|lh| lh.iter().map(|x| Hit { contig: x.contig.clone(), start: x.start, end: x.end,
                 lcb_start: x.lcb_start, lcb_end: x.lcb_end, identity: x.identity }).collect()).collect(),
-            None => par_map(&core_c, threads, |l| map_lcb(&genome_aligner, l)),
+            None => par_map(&core_c, threads, |l| map_lcb(aligner, l)),
         };
         let (mut num, mut den) = (0.0, 0.0);
         for (lcb, id) in core_c.iter().zip(best_lcb_identities(&core_c, &hits_c)) {
@@ -320,7 +347,7 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
         }
         let covered = nucleotide_completeness(&core_c, &hits_c);
         let m = species_match(&core_c, &hits_c, &cal.0);
-        debug!("{}: candidate {} scan {:.2}% covered {:.2}% identityity {:.3} over {} LCBs, match {:.1}% ({})", genome_name(genome),
+        debug!("{}: candidate {} scan {:.2}% covered {:.2}% identity {:.3} over {} LCBs, match {:.1}% ({})", genome_name(genome),
                db.species[c].name, coverage(c), covered, identity, m.found, m.percent, m.matched());
         Cand { sp: c, identity, covered, m, hits: hits_c, on }
     };
@@ -345,12 +372,103 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
     cands.sort_by(|a, b| b.m.matched().cmp(&a.m.matched()).then(b.m.percent.total_cmp(&a.m.percent))
         .then(b.identity.total_cmp(&a.identity)));
     let best = cands.into_iter().next()?;
-    let (target, target_match, all_hits) = (best.sp, best.m, best.hits);
+    Some(Pick { target: best.sp, target_match: best.m, coverage: coverage(best.sp), hits: best.hits })
+}
+
+//per contig: (aligned bp meeting the target's calibrated per-LCB species-match bars, aligned bp) of the target's alignments
+fn target_pass(db: &Db, target: usize, hits: &[AggregateHit]) -> HashMap<usize, (usize, usize)> {
+    let core_t = db.core(target);
+    let cal_t = db.cal(target);
+    let idx: HashMap<&str, usize> = core_t.iter().enumerate().map(|(i, r)| (r.id(), i)).collect();
+    let mut pass: HashMap<usize, (usize, usize)> = HashMap::new();
+    for h in hits.iter().filter(|h| h.species == target) {
+        let name = h.lcb.split(DB_SEP).nth(1).unwrap_or("");
+        if let Some(&i) = idx.get(name) {
+            let e = pass.entry(h.contig).or_insert((0, 0));
+            e.1 += h.block;
+            if h.identity() >= cal_t.0[i] {
+                e.0 += h.block;
+            }
+        }
+    }
+    pass
+}
+
+//target first: the target explains a contig if >= half of its >= CONTIG_MIN_ALIGNED target-aligned bp meet the bars
+fn explained(pass: &HashMap<usize, (usize, usize)>, contig: usize) -> bool {
+    pass.get(&contig).is_some_and(|&(p, t)| t >= CONTIG_MIN_ALIGNED && 2 * p >= t)
+}
+
+//minimap2 index of a subset of the contigs (written to a temporary FASTA: the minimap2 crate cannot index several
+//in-memory sequences)
+fn subset_aligner(contigs: &[FastaRecord], keep: &[usize], genome: &str, threads: usize) -> Aligner<Built> {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let tmp = std::env::temp_dir().join(format!("kore_{}_{}_{}.fa", std::process::id(), N.fetch_add(1, Ordering::Relaxed), genome_name(genome)));
+    let written = (|| -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        for &c in keep {
+            writeln!(w, ">{}", contigs[c].id())?;
+            w.write_all(&contigs[c].seq)?;
+            writeln!(w)?;
+        }
+        w.flush()
+    })();
+    if let Err(e) = written {
+        error!("Unable to write {}: {}", tmp.display(), e);
+        std::process::exit(1);
+    }
+    let aligner = build_aligner(tmp.to_str().unwrap(), threads);
+    let _ = std::fs::remove_file(&tmp);
+    aligner
+}
+
+//given: the species (--species), the only candidate; otherwise the species is detected
+fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Option<usize>) -> Option<Result> {
+    let contigs = read_fasta(Path::new(genome));
+    let assembly_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
+    let genome_aligner = build_aligner(genome, threads);
+    let contig_idx: HashMap<&str, usize> = contigs.iter().enumerate().map(|(i, c)| (c.id(), i)).collect();
+    //species candidates onto the whole assembly and the species chosen among them; without a species match, the
+    //contaminant candidates onto the whole assembly too and the species chosen among all (header, step 1)
+    let (species_cands, mut contaminant_cands) = candidates(db, &contigs, given, genome);
+    let mut scan = Scan { hits: Vec::new(), core_hits: HashMap::new() };
+    scan.add(db, &species_cands, &genome_aligner, &contig_idx, threads, true);
+    let mut pick = pick_species(db, genome, threads, given, &scan, &genome_aligner);
+    if !contaminant_cands.is_empty() && !pick.as_ref().is_some_and(|p| p.target_match.matched()) {
+        debug!("{}: no species match among the species candidates: contaminant candidates mapped onto the whole assembly", genome_name(genome));
+        scan.add(db, &contaminant_cands, &genome_aligner, &contig_idx, threads, true);
+        contaminant_cands.clear();
+        pick = pick_species(db, genome, threads, given, &scan, &genome_aligner);
+    }
+    let source = if given.is_some() { "given" } else { "detected" };
+    let Some(Pick { target, target_match, coverage: species_coverage, hits: all_hits }) = pick else {
+        warn!("{}: does not match any species in the kore db (no core aligned at >= {}% identity); estimates reported as {}",
+              genome_name(genome), SPECIES_IDENTITY, NO_MATCH);
+        return Some(Result {
+            genome: genome_name(genome), species: "none".into(), species_source: "detected", species_coverage: 0.0,
+            species_match: SpeciesMatch { found: 0, percent: 0.0 }, foreign_assessed: true, completeness: 0.0,
+            redundancy: 0.0, second_copy_identity: None, foreign: Vec::new(), lcbs_found: 0, divergence: None,
+            assembly_bp, genome_size: f64::NAN, genome_size_min: f64::NAN, divergence_ref: None, genome_size_max: f64::NAN, core: Arc::new(Vec::new()), hits: Vec::new(),
+        });
+    };
     if !target_match.matched() {
         let what = if given.is_some() { format!("the species {}", db.species[target].name) }
                    else { format!("any species in the kore db (closest: {})", db.species[target].name) };
         warn_no_match(genome, &what, &target_match);
     }
+    //contaminant candidates onto the contigs the target does not explain: those are the only contigs another species can
+    //win (the target-first rule below gives every explained contig to the target). Short contigs too: aligned bp sums
+    //alignment blocks, which may overlap, so a contig shorter than CONTIG_MIN_ALIGNED can still be won.
+    if !contaminant_cands.is_empty() {
+        let pass = target_pass(db, target, &scan.hits);
+        let rest: Vec<usize> = (0..contigs.len()).filter(|&c| !explained(&pass, c)).collect();
+        debug!("{}: contaminant candidates onto {} of {} contigs", genome_name(genome), rest.len(), contigs.len());
+        if !rest.is_empty() {
+            let rest_aligner = subset_aligner(&contigs, &rest, genome, threads);
+            scan.add(db, &contaminant_cands, &rest_aligner, &contig_idx, threads, false);
+        }
+    }
+    let hits = scan.hits;
 
     //contig assignment: highest bp-weighted identity over >= CONTIG_MIN_ALIGNED aligned bp
     let mut agg: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
@@ -367,7 +485,8 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
         let id = 100.0 * m as f64 / bp as f64;
         let better = match winner.get(&c) {
             None => true,
-            Some(&(_, wid, wbp)) => id > wid || (id == wid && bp > wbp),
+            //ties (sister species with identical core segments) to the lower species index: deterministic, not hash order
+            Some(&(wsp, wid, wbp)) => id > wid || (id == wid && (bp > wbp || (bp == wbp && sp < wsp))),
         };
         if better {
             winner.insert(c, (sp, id, bp));
@@ -377,30 +496,11 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
     //target first: a contig stays with the target if >= half of its target-aligned bp is in alignments meeting the
     //target's calibrated per-LCB species-match bars, i.e. it lies within the target species' own variation; only
     //contigs the target cannot explain are left to the foreign species they match best
-    {
-        let core_t = db.core(target);
-        let cal_t = db.cal(target);
-        let idx: HashMap<&str, usize> = core_t.iter().enumerate().map(|(i, r)| (r.id(), i)).collect();
-        let mut pass: HashMap<usize, (usize, usize)> = HashMap::new(); //contig -> (bp meeting bars, bp aligned to target)
-        for h in hits.iter().filter(|h| h.species == target) {
-            let name = h.lcb.split(DB_SEP).nth(1).unwrap_or("");
-            if let Some(&i) = idx.get(name) {
-                let e = pass.entry(h.contig).or_insert((0, 0));
-                e.1 += h.block;
-                if h.identity() >= cal_t.0[i] {
-                    e.0 += h.block;
-                }
-            }
-        }
-        for (&c, w) in winner.iter_mut() {
-            if w.0 != target {
-                if let Some(&(p, t)) = pass.get(&c) {
-                    if t >= CONTIG_MIN_ALIGNED && 2 * p >= t {
-                        if let Some(&(bp, m)) = agg.get(&(c, target)) {
-                            *w = (target, 100.0 * m as f64 / bp as f64, bp);
-                        }
-                    }
-                }
+    let pass = target_pass(db, target, &hits);
+    for (&c, w) in winner.iter_mut() {
+        if w.0 != target && explained(&pass, c) {
+            if let Some(&(bp, m)) = agg.get(&(c, target)) {
+                *w = (target, 100.0 * m as f64 / bp as f64, bp);
             }
         }
     }
@@ -463,7 +563,7 @@ fn analyse(db: &Db, genome: &str, threads: usize, args: &EstimateArgs, given: Op
 
     Some(Result {
         genome: genome_name(genome), species: db.species[target].name.clone(), species_source: source,
-        species_coverage: coverage(target), species_match: target_match, foreign_assessed: true, completeness: nucleotide_completeness(&core, &kept),
+        species_coverage, species_match: target_match, foreign_assessed: true, completeness: nucleotide_completeness(&core, &kept),
         redundancy: 100.0 * cov2 as f64 / core_bp.max(1) as f64,
         second_copy_identity: second, foreign, lcbs_found: found_count(&core, &kept), divergence: core_divergence(&core, &kept), assembly_bp,
         genome_size: db.species[target].genome_size, divergence_ref: db.div_ref(target), genome_size_min: db.species[target].genome_size_min, genome_size_max: db.species[target].genome_size_max, core, hits: kept,
