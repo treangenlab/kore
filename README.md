@@ -13,9 +13,9 @@
 
 ### Why use *kore*
 1. **Accuracy** -- *kore* is nearly 1-2 points better on MAE than existing tools, and had lower per-species bias for most species.
-2. **Speed** -- *kore* is nearly 2-3x faster than existing approaches, and more if you run large batches of genomes altogether.
+2. **Speed** -- *kore* is nearly 10-50x faster than existing approaches, and more if you run large batches of genomes altogether.
 3. **Annotation free** -- *kore* does not require any annotations, it simply matches DNA to DNA.
-4. **Robust to errors and assembly N50** -- *kore* is much less affected by common assembly quality issues (fragmentation, low N50) than existing tools.
+4. **Robust to errors and assembly N50** -- *kore* is much less affected by common assembly quality issues (fragmentation, low N50 and Q scores) than existing tools.
 5. **Names the contaminant** -- contamination from another species in the database is reported with the species it comes from.
 
 ### How does *kore* work
