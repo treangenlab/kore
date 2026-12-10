@@ -1,19 +1,19 @@
 # *kore* - accurate and robust bacterial genome completeness and contamination estimation
 
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/treangenlab/kore/rust.yml) 
-[![GitHub License](https://img.shields.io/github/license/treangenlab/bronko)](https://github.com/treangenlab/kore/blob/main/LICENSE)
+[![GitHub License](https://img.shields.io/github/license/treangenlab/kore)](https://github.com/treangenlab/kore/blob/main/LICENSE)
 [![Conda Downloads](https://img.shields.io/conda/d/bioconda/kore)](https://anaconda.org/channels/bioconda/packages/kore/overview)
 [![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/treangenlab/kore)](https://github.com/treangenlab/kore/releases)
 [![Open Issues](https://img.shields.io/github/issues/treangenlab/kore)](https://github.com/treangenlab/kore/issues)
 
 ## Introduction
-*kore* is a bacterial genome completeness and contamination estimator that utilizes species specific core genomes for it's estimations. It is pretty much a stand-in replacement for BUSCO/CheckM/CheckM2.
+*kore* is a bacterial genome completeness and contamination estimator that utilizes species specific core genomes for its estimations. It is pretty much a stand-in replacement for BUSCO/CheckM/CheckM2.
 
 *kore* compares each assembly directly against the core genome of its species, and names the species of any contamination it finds. It is intended for species with core genomes in our database, not for distant relatives or novel species. In that case, we still recommend using CheckM2.
 
 ### Why use *kore*
 1. **Accuracy** -- *kore* is nearly 1-2 points better on MAE than existing tools, and had lower per-species bias for most species.
-2. **Speed** -- *kore* is nearly 10-50x faster than existing approaches, and more if you run large batches of genomes altogether.
+2. **Speed** -- *kore* is nearly 10-50x faster than existing approaches, depending on how many genomes you run at a time. 
 3. **Annotation free** -- *kore* does not require any annotations, it simply matches DNA to DNA.
 4. **Robust to errors and assembly N50** -- *kore* is much less affected by common assembly quality issues (fragmentation, low N50 and Q scores) than existing tools.
 5. **Names the contaminant** -- contamination from another species in the database is reported with the species it comes from.
@@ -33,7 +33,7 @@ If an assembly does not match its species' core (too few of the core's LCBs are 
 ## Requirements
 `kore estimate` has no requirements beyond *kore* itself.
 
-`kore build` also needs [Parsnp2](https://github.com/marbl/parsnp) (v2.1 or newer), [skani](https://github.com/bluenote-1577/skani) and [BLAST+](https://blast.ncbi.nlm.nih.gov/doc/blast-help/downloadblastdata.html) on your `PATH`. The easiest way to get these is through conda, but these will be automatically instaled if you install *kore* directly. 
+`kore build` also needs [Parsnp2](https://github.com/marbl/parsnp) (v2.1 or newer), [skani](https://github.com/bluenote-1577/skani) and [BLAST+](https://blast.ncbi.nlm.nih.gov/doc/blast-help/downloadblastdata.html) on your `PATH`. The easiest way to get these is through conda, but these will be automatically installed if you install *kore* directly. 
 
 ## Installation Instructions
 
