@@ -506,6 +506,7 @@ fn species_command(args: &BuildArgs, dir: &Path, threads: usize) -> Command {
     if let Some(s) = &args.skani_ani { c.arg("--skani-ani").arg(s); }
     if let Some(p) = &args.prefer { c.arg("--prefer").arg(p); }
     if args.keep_intermediate { c.arg("--keep-intermediate"); }
+    if args.no_small_core_rebuild { c.arg("--no-small-core-rebuild"); }
     if args.debug { c.arg("--debug"); }
     if args.verbose { c.arg("--verbose"); }
     //the child logs to <species>/kore.log; its terminal output also goes to a file, so a failure before logging
@@ -660,6 +661,54 @@ pub fn calibrate(core: &[FastaRecord], genomes: &[String], dir: &Path, threads: 
           pcts.iter().copied().fold(f64::INFINITY, f64::min), percentile(&mut pcts, 50.0));
 }
 
+//replicate sets of n genomes (in sampling order)
+fn sample_sets(args: &BuildArgs, n: usize, genomes: &[String], cluster_of: &HashMap<String, Option<usize>>,
+               ordered_clusters: &[(String, usize)]) -> Vec<Vec<String>> {
+    match args.sampling {
+        Sampling::Cluster => {
+            let r = cluster_replicates(cluster_of, n, args.replicates);
+            match args.replicate_grouping {
+                Grouping::Dealt => deal_genomes(genomes, n, r),
+                Grouping::Clade => clade_genomes(ordered_clusters, n, r),
+            }
+        }
+        Sampling::Random => partition_genomes(genomes, n, args.replicates),
+    }
+}
+
+//cluster-diverse genomes in sampling order, for the genome size and the calibration
+fn sampled_order(sets: &[Vec<String>]) -> Vec<String> {
+    let mut sampled: Vec<String> = Vec::new();
+    for k in 0..sets.iter().map(|s| s.len()).max().unwrap_or(0) {
+        for set in sets {
+            if let Some(g) = set.get(k) && !sampled.contains(g) {
+                sampled.push(g.clone());
+            }
+        }
+    }
+    sampled
+}
+
+//parsnp on each replicate set, consensus LCBs, cross-replicate intersection (intermediates in dir)
+fn build_core(args: &BuildArgs, sets: &[Vec<String>], dir: &Path) -> Vec<FastaRecord> {
+    info!("Running {} parsnp replicate(s) of {} genomes", sets.len(), sets[0].len());
+    let unzipped = decompress_genomes(sets, &dir.join("genomes"));
+    let replicate_dirs = run_replicates(&unzipped, &dir.join("parsnp"), args.threads);
+    info!("Finished parsnp replicates");
+    let consensus_fastas = build_consensus(&replicate_dirs, &dir.join("consensus"), args.min_length, args.max_diversity);
+    let mut core = merge_replicates(&consensus_fastas, &dir.join("blast"), args.replicate_identity, args.min_length, args.threads);
+    rename_core(&mut core);
+    core
+}
+
+//small-core rule: the number of replicates of SMALL_CORE_N_GENOMES to rebuild the core from, or None to keep the default
+//core (enough genomes, core under SMALL_CORE_FRACTION of the genome size, at most SMALL_CORE_MAX_REPLICATES replicates)
+fn small_core_replicates(n_genomes: usize, core_bp: usize, genome_size: f64, clusters: usize, n: usize, requested: usize) -> Option<usize> {
+    let r = clusters.div_ceil(SMALL_CORE_N_GENOMES).max(requested);
+    (n > SMALL_CORE_N_GENOMES && n_genomes >= SMALL_CORE_MIN_GENOMES && (core_bp as f64) < SMALL_CORE_FRACTION * genome_size
+        && r <= SMALL_CORE_MAX_REPLICATES).then_some(r)
+}
+
 //one species' core, built in its own folder of the db (run as its own process by build())
 fn build_species(args: &BuildArgs, out_dir: &Path) {
     init_logging(log_level(args.verbose, args.debug), &out_dir.join(LOG_FILE));
@@ -683,41 +732,33 @@ fn build_species(args: &BuildArgs, out_dir: &Path) {
     let cluster_of: HashMap<String, Option<usize>> = ordered.iter().cloned().collect();
     let genomes: Vec<String> = ordered.into_iter().map(|(g, _)| g).collect();
 
-    let sets = match args.sampling {
-        Sampling::Cluster => {
-            let r = cluster_replicates(&cluster_of, args.n_genomes, args.replicates);
-            match args.replicate_grouping {
-                Grouping::Dealt => deal_genomes(&genomes, args.n_genomes, r),
-                Grouping::Clade => clade_genomes(&ordered_clusters, args.n_genomes, r),
-            }
-        }
-        Sampling::Random => partition_genomes(&genomes, args.n_genomes, args.replicates),
-    };
-    info!("Running {} parsnp replicate(s) of {} genomes", sets.len(), sets[0].len());
-    write_sampled(&sets, &cluster_of, &out_dir.join(SAMPLED_GENOMES));
-    //cluster-diverse genomes in sampling order, for the genome size and the calibration
-    let mut sampled: Vec<String> = Vec::new();
-    for k in 0..sets.iter().map(|s| s.len()).max().unwrap_or(0) {
-        for set in &sets {
-            if let Some(g) = set.get(k) && !sampled.contains(g) {
-                sampled.push(g.clone());
-            }
-        }
+    let mut sets = sample_sets(args, args.n_genomes, &genomes, &cluster_of, &ordered_clusters);
+    let mut core = build_core(args, &sets, &tmp_dir);
+    let mut sampled = sampled_order(&sets);
+    let mut size = genome_size(&sampled);
+    let core_bp = |c: &[FastaRecord]| c.iter().map(|r| r.seq.len()).sum::<usize>();
+    let mut rebuilt: Option<(usize, usize)> = None; //(default core bp, replicates of the rebuild)
+    let clusters = cluster_of.values().flatten().collect::<HashSet<_>>().len();
+    if !args.no_small_core_rebuild && args.sampling == Sampling::Cluster
+        && let Some(r) = small_core_replicates(genomes.len(), core_bp(&core), size, clusters, args.n_genomes, args.replicates) {
+        info!("Core is {:.1}% of the genome size (< {:.0}%, {} genomes): rebuilding it from {} replicates of {} genomes",
+              100.0 * core_bp(&core) as f64 / size, 100.0 * SMALL_CORE_FRACTION, genomes.len(), r, SMALL_CORE_N_GENOMES);
+        rebuilt = Some((core_bp(&core), r));
+        sets = sample_sets(args, SMALL_CORE_N_GENOMES, &genomes, &cluster_of, &ordered_clusters);
+        core = build_core(args, &sets, &tmp_dir.join(SMALL_CORE_DIR));
+        sampled = sampled_order(&sets);
+        size = genome_size(&sampled);
+        info!("Small-core rebuild: {} bp -> {} bp", rebuilt.unwrap().0, core_bp(&core));
     }
-
-    let unzipped = decompress_genomes(&sets, &tmp_dir.join("genomes"));
-    let replicate_dirs = run_replicates(&unzipped, &tmp_dir.join("parsnp"), args.threads);
-    info!("Finished parsnp replicates");
-
-    let consensus_fastas = build_consensus(&replicate_dirs, &tmp_dir.join("consensus"), args.min_length, args.max_diversity);
-    let mut core = merge_replicates(&consensus_fastas, &tmp_dir.join("blast"), args.replicate_identity, args.min_length, args.threads);
-    rename_core(&mut core);
+    write_sampled(&sets, &cluster_of, &out_dir.join(SAMPLED_GENOMES));
     write_core_tsv(&core, &out_dir.join(CORE_TSV));
-    info!("Final core: {} LCBs ({} bp)", core.len(), core.iter().map(|r| r.seq.len()).sum::<usize>());
+    info!("Final core: {} LCBs ({} bp)", core.len(), core_bp(&core));
 
-    let size = genome_size(&sampled);
     let (size_min, size_max) = genome_size_range(&genomes);
     let mut info = fs::read_to_string(out_dir.join(SPECIES_INFO)).unwrap_or_default();
+    if let Some((bp, r)) = rebuilt {
+        info.push_str(&format!("core_rebuild\t{} replicates of {} genomes\ncore_bp_default\t{}\n", r, SMALL_CORE_N_GENOMES, bp));
+    }
     info.push_str(&format!("genome_size_min\t{:.0}\ngenome_size_max\t{:.0}\n", size_min, size_max));
     info.push_str(&format!("genome_size\t{:.0}\ncore_lcbs\t{}\ncore_bp\t{}\ngenomes_checksum\t{}\n", size, core.len(),
                            core.iter().map(|r| r.seq.len()).sum::<usize>(), checksum(&out_dir.join(SPECIES_GENOMES))));
@@ -815,5 +856,30 @@ mod cluster_replicate_tests {
         assert!(sets[0].iter().all(|g| g.starts_with("c0") || g.starts_with("c1")));
         assert!(sets[1].iter().all(|g| g.starts_with("c2") || g.starts_with("c3")));
         assert!(sets.iter().all(|s| s.len() == 4));
+    }
+}
+
+#[cfg(test)]
+mod small_core_tests {
+    use super::*;
+
+    #[test]
+    fn rebuilds_small_core_with_enough_genomes() {
+        //H. pylori_C: 216 genomes, 185 clusters, 25 kb core of 1.6 Mb -> 19 replicates of 10
+        assert_eq!(small_core_replicates(216, 25_277, 1_601_954.0, 185, 100, 1), Some(19));
+    }
+
+    #[test]
+    fn keeps_default_core() {
+        assert_eq!(small_core_replicates(216, 700_000, 1_600_000.0, 185, 100, 1), None); //core >= 40%
+        assert_eq!(small_core_replicates(24, 25_000, 1_600_000.0, 20, 100, 1), None); //too few genomes
+        assert_eq!(small_core_replicates(2888, 1_000_000, 5_000_000.0, 475, 100, 1), None); //E. coli: 48 replicates
+        assert_eq!(small_core_replicates(216, 25_000, 1_600_000.0, 185, 10, 1), None); //already replicates of 10
+    }
+
+    #[test]
+    fn replicate_cap_is_inclusive() {
+        assert_eq!(small_core_replicates(300, 1, 100.0, 250, 100, 1), Some(25));
+        assert_eq!(small_core_replicates(300, 1, 100.0, 251, 100, 1), None);
     }
 }

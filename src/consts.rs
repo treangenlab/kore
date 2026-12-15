@@ -19,6 +19,13 @@ pub const MAX_PARALLEL_PARSNP: usize = 4;
 pub const DEFAULT_MIN_GENOMES: usize = 5; //species with fewer genomes in a --species-table are skipped
 pub const DEFAULT_CORES_AT_ONCE: usize = 1;
 
+//small core build for unusualy small core genomes
+pub const SMALL_CORE_FRACTION: f64 = 0.40;
+pub const SMALL_CORE_MIN_GENOMES: usize = 25; //fewer build genomes: replicates of 10 gain little over one alignment
+pub const SMALL_CORE_N_GENOMES: usize = 10;
+pub const SMALL_CORE_MAX_REPLICATES: usize = 25;
+pub const SMALL_CORE_DIR: &str = "small_core"; //intermediate subfolder of the rebuild
+
 //BUILD: LCB filters
 pub const DEFAULT_MIN_LCB_LENGTH: usize = 150;
 pub const DEFAULT_MAX_LCB_DIVERSITY: f64 = 0.15; //max fraction of variable columns (raised to DIVERSITY_PERCENTILE if higher)
