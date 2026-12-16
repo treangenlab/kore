@@ -1,9 +1,4 @@
-//GTDB taxonomy for kore build: downloaded once (bac120 + ar53 taxonomy of GTDB_RELEASE, ~10 MB) into $KORE_TAXONOMY
-//or ~/.kore/gtdb_<release>, then used to check species names and to give each species its lineage. The family is
-//the mask group: masks are computed between species of the same family.
-//
-//Species names are accepted as the GTDB name ("Escherichia coli", "Bacillus_A anthracis"), with or without "s__",
-//or as kore's folder name (lowercase, spaces -> "_": "escherichia_coli", "bacillus_a_anthracis").
+//GTDB species names and lineages, downloaded on first use. Details: docs/code.md
 use crate::consts::*;
 use crate::util::in_path;
 

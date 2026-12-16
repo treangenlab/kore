@@ -1,15 +1,4 @@
-//FracMinHash screen of the kore db cores (kore estimate with a db; consts::SCREEN_SKETCH).
-//
-//Each core is sketched once (canonical k-mers of length SKETCH_K whose 64-bit hash is below 2^64 / SKETCH_SCALE, i.e.
-//~1 in SKETCH_SCALE k-mers); an assembly is sketched the same way. Species candidates: the SKETCH_SPECIES_CANDIDATES
-//species whose cores share the largest fraction of their sketch with it (containment). Contaminant candidates: the
-//other species by reassigned containment (each hash kept only by the species of highest containment having it, as
-//sylph), >= SKETCH_CONTAMINANT_CONTAINMENT. Their cores are then mapped onto the assembly (contam::analyse), so no
-//index of all cores is loaded; every rule after the alignments (species choice, contig assignment, masks, breadth,
-//completeness) is the same as with the aggregate.
-//
-//  <db>/cores.sketch  binary: magic, k, scale, species count, per species (name, sketch size), then (hash, species)
-//                     pairs sorted by hash. Written by kore build; built on first use when missing.
+//FracMinHash screen of the db: which species' cores to align to an assembly. Details and file format: docs/code.md
 use crate::aggregate::{DbSpecies, core_path};
 use crate::consts::*;
 use crate::util::read_fasta;

@@ -64,7 +64,7 @@ fn estimate_runs() {
         fs::write(dir.join("genomes.txt"), genomes.join("\n")).unwrap();
     }
     kore(&["build", "--aggregate-only", "-t", "4", "-o", db.to_str().unwrap()]);
-    for f in ["species.tsv", "aggregate.mmi", "masks/mycoplasma_capricolum.tsv", "cores/mycoplasma_capricolum/calibration.tsv"] {
+    for f in ["species.tsv", "cores.sketch", "masks/mycoplasma_capricolum.tsv", "cores/mycoplasma_capricolum/calibration.tsv"] {
         assert!(db.join(f).exists(), "missing {}", f);
     }
     estimate(&db, &tmp("estimate_out"));

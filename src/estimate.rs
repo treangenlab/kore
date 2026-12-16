@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use minimap2::{Aligner, Built};
+use minimap2::{Aligner, Built, Strand};
 
 //what estimate runs against
 enum Target {
@@ -83,7 +83,7 @@ pub fn genome_name(path: &str) -> String {
     Path::new(name).file_stem().unwrap().to_string_lossy().into_owned()
 }
 
-//minimap2 -c -x asm20 --secondary=yes -p 0.5 -N 20 -m 30 -s 40, indexed on the genome
+//minimap2 -c -x asm20 --secondary=yes -p 0.2 -N 20 -m 30 -s 40 (consts MM_*), indexed on the genome
 pub fn build_aligner(genome: &str, threads: usize) -> Aligner<Built> {
     let mut aligner = Aligner::builder().asm20().with_cigar().with_index_threads(threads);
     aligner.mapopt.pri_ratio = MM_SECONDARY_RATIO;
@@ -111,8 +111,8 @@ pub fn map_lcb(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<Hit> {
     map_lcb_full(aligner, lcb).into_iter().map(|x| x.0).collect()
 }
 
-//map_lcb with each hit's alignment block length and matching bases (sketch-screen contig assignment)
-pub fn map_lcb_full(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<(Hit, usize, usize)> {
+//map_lcb with each hit's alignment block length, matching bases and strand (true: reverse), for the foreign regions
+pub fn map_lcb_full(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<(Hit, usize, usize, bool)> {
     let mappings = aligner.map(&lcb.seq, false, false, None, None, None).unwrap_or_else(|e| {
         error!("minimap2 failed to map {}: {}", lcb.id(), e);
         std::process::exit(1);
@@ -127,7 +127,7 @@ pub fn map_lcb_full(aligner: &Aligner<Built>, lcb: &FastaRecord) -> Vec<(Hit, us
             lcb_start: m.query_start as usize + 1,
             lcb_end: m.query_end as usize,
             identity: 100.0 * m.match_len as f64 / m.block_len as f64,
-        }, m.block_len as usize, m.match_len as usize))
+        }, m.block_len as usize, m.match_len as usize, m.strand == Strand::Reverse))
         .collect()
 }
 

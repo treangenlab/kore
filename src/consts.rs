@@ -19,6 +19,13 @@ pub const MAX_PARALLEL_PARSNP: usize = 4;
 pub const DEFAULT_MIN_GENOMES: usize = 5; //species with fewer genomes in a --species-table are skipped
 pub const DEFAULT_CORES_AT_ONCE: usize = 1;
 
+//small core build for unusualy small core genomes
+pub const SMALL_CORE_FRACTION: f64 = 0.40;
+pub const SMALL_CORE_MIN_GENOMES: usize = 25; //fewer build genomes: replicates of 10 gain little over one alignment
+pub const SMALL_CORE_N_GENOMES: usize = 10;
+pub const SMALL_CORE_MAX_REPLICATES: usize = 25;
+pub const SMALL_CORE_DIR: &str = "small_core"; //intermediate subfolder of the rebuild
+
 //BUILD: LCB filters
 pub const DEFAULT_MIN_LCB_LENGTH: usize = 150;
 pub const DEFAULT_MAX_LCB_DIVERSITY: f64 = 0.15; //max fraction of variable columns (raised to DIVERSITY_PERCENTILE if higher)
@@ -54,17 +61,12 @@ pub const BUILD_OUTPUT: &str = "build_output.log"; //kept only when a species bu
 pub const CALIBRATION_LCBS: &str = "calibration.tsv";
 pub const CALIBRATION_GENOMES: &str = "calibration_genomes.tsv";
 pub const CALIBRATION_N: usize = 20; //build genomes mapped back for calibration
-pub const AGGREGATE_FASTA: &str = "aggregate.fasta"; //every core, for building the masks
-pub const AGGREGATE_INDEX: &str = "aggregate.mmi";
 pub const MASK_RELATIVES_SUFFIX: &str = ".relatives.tsv";
 
 //MASKS: relatives' core sequence a species' own genomes carry, ignored when calling that relative as a contaminant
 pub const DEFAULT_MASK_GENOMES: usize = 100;
 pub const MASK_IDENTITY: f64 = 95.0; //= FOREIGN_IDENTITY
-pub const MASK_TILE: usize = 5_000; //build genomes cut into contig-sized tiles...
-pub const MASK_TILE_STEP: usize = 2_500; //...every this many bp
-pub const AGGREGATE_SECONDARY_RATIO: f32 = 0.2; //minimap2 -p for the tiles
-pub const AGGREGATE_MAX_SECONDARY: i32 = 100; //minimap2 -N for the tiles
+pub const MASK_WINDOW: usize = 250; //identity is judged in windows of this many bp along each alignment
 
 //GTDB TAXONOMY (downloaded on first use)
 pub const GTDB_RELEASE: &str = "r232";
@@ -110,8 +112,8 @@ pub const SPECIES_GENUS_CANDIDATES: usize = 10; //more of the same genera, verif
 pub const SPECIES_CONFIDENT_MATCH: f64 = 98.0;
 
 //CONTAMINATION
-pub const CONTIG_MIN_ALIGNED: usize = 1_000; //aligned bp for a contig to be assigned to a species
-pub const FOREIGN_IDENTITY: f64 = 95.0;
+pub const FOREIGN_IDENTITY: f64 = 95.0; //min identity (%) of a foreign core's alignment
+pub const FOREIGN_MIN_REGION: usize = 250; //min length (bp) of a foreign region of the assembly
 pub const DEFAULT_CALL_BREADTH: f64 = 1.0; //min % of a foreign species' diagnostic core to call it
 pub const DEFAULT_CALL_LCBS: usize = 10; //min LCBs with CALL_LCB_BP covered to call it
 pub const CALL_LCB_BP: usize = 500;

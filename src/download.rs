@@ -1,5 +1,4 @@
-//kore download: fetch species cores or the whole kore db. Not implemented yet: the hosting location of the db is
-//still to be decided. The command and its arguments exist so the interface is fixed.
+//kore download: not implemented yet, the arguments exist so the interface is fixed
 use crate::cli::DownloadArgs;
 use crate::consts::*;
 

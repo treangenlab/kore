@@ -95,7 +95,7 @@ pub struct BuildArgs {
     #[clap(long="seed", default_value_t = DEFAULT_SEED, help_heading="CORE GENOME", help="Random seed for genome sampling")]
     pub seed: u64,
 
-    //hidden: alternative sampling, kept for testing
+    //hidden: alternative sampling
     #[clap(long="sampling", value_enum, default_value_t = Sampling::Cluster, hide = true, help="Genome sampling: cluster (one genome per ANI cluster in turn) or random")]
     pub sampling: Sampling,
 
@@ -104,6 +104,9 @@ pub struct BuildArgs {
 
     #[clap(long="skani-ani", conflicts_with = "species_table", hide = true, help="Existing skani triangle --sparse output to cluster from (one species only)")]
     pub skani_ani: Option<String>,
+
+    #[clap(long="no-small-core-rebuild", hide = true, help="Keep the default core even when it is small (no rebuild from replicates of 10 genomes)")]
+    pub no_small_core_rebuild: bool,
 
     #[clap(long="prefer", hide = true, help="Genomes to sample first in each ANI cluster (one path per line, optional tab + priority, lower first)")]
     pub prefer: Option<String>,
@@ -199,8 +202,7 @@ pub struct EstimateArgs {
     #[clap(short, long="threads", default_value_t=DEFAULT_THREADS, help="Number of threads")]
     pub threads: usize,
 
-    #[clap(long="parallel", help="Assemblies processed at once (default: one per thread); each gets threads / parallel \
-           threads. Fewer at once uses less memory")]
+    #[clap(long="parallel", help="Number of assemblies processed at once (default: one per thread)")]
     pub parallel: Option<usize>,
 
     //Debug mode
