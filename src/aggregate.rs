@@ -1,21 +1,5 @@
-//Aggregate step of kore build: every species core in <db>/cores/ combined into the kore db used by kore estimate.
-//
-//  <db>/aggregate.fasta   every core's LCBs, renamed <species>|<lcb>
-//  <db>/aggregate.mmi     minimap2 (asm20) index of aggregate.fasta (used to build the masks below)
-//  <db>/cores.sketch      FracMinHash sketch of every core (sketch.rs): kore estimate's candidate species screen
-//  <db>/species.tsv       one row per species: GTDB lineage, mask group (family), core size, genome size, masks
-//  <db>/masks/<sp>.tsv    (lcb, start, end): the parts of its relatives' cores that species <sp>'s own build genomes
-//                         carry at >= MASK_IDENTITY. Relatives = other species of the same GTDB family. Built the way
-//                         contamination is detected: each build genome is cut into contig-sized tiles (MASK_TILE,
-//                         every MASK_TILE_STEP bp) mapped onto the aggregate exactly as kore estimate maps contigs, so
-//                         whatever a clean genome of <sp> would hit at the foreign identity bar is masked (judging
-//                         whole relative LCBs by their average identity instead missed locally identical stretches).
-//  <db>/masks/<sp>.relatives.tsv  which relatives (and core checksums) the mask covers: rerunning the aggregate
-//                         only maps relatives that are new or whose core changed, so adding a species is cheap.
-//
-//Why the mask: a relative's core can contain sequence most genomes of a species carry outside that species' own
-//core (a conserved gene, or an accessory gene that is core in the relative). Without it a clean genome of the
-//species covers part of its relatives' cores and they are wrongly called as contaminants.
+//Last step of kore build: combines the species cores into the db used by kore estimate (species.tsv, masks, cores.sketch).
+//Details: docs/code.md
 use crate::consts::*;
 use crate::util::*;
 
@@ -32,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use minimap2::{Aligner, Built};
+use minimap2::{Aligner, Built, Strand};
 
 pub struct DbSpecies {
     pub name: String,
@@ -49,61 +33,6 @@ pub struct DbSpecies {
 pub fn core_path(db: &Path, species: &str) -> PathBuf {
     let p = db.join(DB_CORES_DIR).join(species).join(CORE_FASTA);
     if p.exists() { p } else { db.join(DB_CORES_DIR).join(format!("{}.fasta", species)) }
-}
-
-//minimap2 -c -x asm20 --secondary=yes -p AGGREGATE_SECONDARY_RATIO -N AGGREGATE_MAX_SECONDARY -m 30 -s 40
-pub fn aggregate_aligner(index: &Path, threads: usize) -> Aligner<Built> {
-    let mut aligner = Aligner::builder().asm20().with_cigar().with_index_threads(threads);
-    aligner.mapopt.pri_ratio = AGGREGATE_SECONDARY_RATIO;
-    aligner.mapopt.best_n = AGGREGATE_MAX_SECONDARY;
-    aligner.mapopt.min_chain_score = MM_MIN_CHAIN_SCORE;
-    aligner.mapopt.min_dp_max = MM_MIN_DP_SCORE;
-    aligner.with_index(index, None).unwrap_or_else(|e| {
-        error!("Unable to load minimap2 index {}: {}", index.display(), e);
-        std::process::exit(1);
-    })
-}
-
-pub struct AggregateHit {
-    pub contig: usize, //index of the contig in the assembly
-    pub species: usize, //index in the db species list
-    pub lcb: String, //full aggregate name, <species>|<lcb>
-    pub lcb_start: usize, //1-based, inclusive, on the LCB
-    pub lcb_end: usize,
-    pub block: usize,
-    pub matches: usize,
-}
-
-impl AggregateHit {
-    pub fn identity(&self) -> f64 {
-        100.0 * self.matches as f64 / self.block as f64
-    }
-}
-
-//alignments of every contig to the aggregate (blocks >= MIN_ALN_LEN, identity >= MIN_ALN_IDENTITY)
-pub fn map_to_aggregate(aligner: &Aligner<Built>, contigs: &[FastaRecord], species_index: &HashMap<String, usize>) -> Vec<AggregateHit> {
-    let mut hits = Vec::new();
-    for (ci, contig) in contigs.iter().enumerate() {
-        if contig.seq.is_empty() {
-            continue;
-        }
-        let mappings = aligner.map(&contig.seq, false, false, None, None, None).unwrap_or_else(|e| {
-            error!("minimap2 failed to map {}: {}", contig.id(), e);
-            std::process::exit(1);
-        });
-        for m in mappings {
-            if m.block_len < MIN_ALN_LEN || 100.0 * m.match_len as f64 / (m.block_len as f64) < MIN_ALN_IDENTITY {
-                continue;
-            }
-            let lcb = m.target_name.as_ref().map_or(String::new(), |n| n.to_string());
-            let Some(sp) = lcb.split(DB_SEP).next().and_then(|s| species_index.get(s)) else { continue };
-            hits.push(AggregateHit {
-                contig: ci, species: *sp, lcb, lcb_start: m.target_start as usize + 1, lcb_end: m.target_end as usize,
-                block: m.block_len as usize, matches: m.match_len as usize,
-            });
-        }
-    }
-    hits
 }
 
 //<db>/species.tsv, by column name
@@ -296,24 +225,62 @@ fn fill_size_range(sps: &mut [Sp], threads: usize) {
     }
 }
 
-//contig-sized pieces of a genome for its masks: MASK_TILE bp starting every MASK_TILE_STEP bp along each replicon
-fn tile_genome(contigs: &[FastaRecord]) -> Vec<FastaRecord> {
-    let mut tiles = Vec::new();
-    for c in contigs {
-        let n = c.seq.len();
-        let mut start = 0;
-        loop {
-            let end = (start + MASK_TILE).min(n);
-            if end > start {
-                tiles.push(FastaRecord { header: format!("{}_{}", c.id(), start), seq: c.seq[start..end].to_vec() });
+//parts of an LCB (1-based, inclusive) in a window of MASK_WINDOW bp of the LCB that matches the genome at >= identity:
+//matches / (window + bases deleted within it). An alignment shorter than the window is judged as a whole.
+//cs: the alignment's minimap2 cs string (runs backwards along the LCB when rev); start..end: 0-based half-open on the LCB
+fn identical_windows(cs: &str, start: usize, end: usize, rev: bool, identity: f64) -> Vec<(usize, usize)> {
+    let b = cs.as_bytes();
+    //running totals per LCB base: matches, and bases of the genome missing from the LCB before it
+    let (mut matches, mut deleted) = (vec![0usize], vec![0usize]);
+    let mut pending = 0;
+    let mut k = 0;
+    while k < b.len() {
+        let mut e = k + 1;
+        while e < b.len() && b[e].is_ascii_alphanumeric() {
+            e += 1;
+        }
+        let (bases, ok) = match b[k] {
+            b':' => (cs[k + 1..e].parse().unwrap(), 1), //identical run
+            b'*' => (1, 0), //substitution
+            b'+' => (e - k - 1, 0), //bases only in the LCB
+            b'-' => { pending += e - k - 1; (0, 0) } //bases only in the genome
+            op => panic!("unexpected operation {} in cs string", op as char),
+        };
+        for _ in 0..bases {
+            matches.push(matches[matches.len() - 1] + ok);
+            deleted.push(deleted[deleted.len() - 1] + pending);
+            pending = 0;
+        }
+        k = e;
+    }
+    let n = matches.len() - 1;
+    assert_eq!(n, end - start, "cs string does not span the alignment");
+    let w = MASK_WINDOW.min(n);
+    let mut out: Vec<(usize, usize)> = Vec::new(); //0-based half-open along the cs string
+    for i in 0..=n - w {
+        let (m, d) = (matches[i + w] - matches[i], deleted[i + w] - deleted[i]);
+        if w > 0 && 100.0 * m as f64 >= identity * (w + d) as f64 {
+            match out.last_mut() {
+                Some(l) if i <= l.1 => l.1 = i + w,
+                _ => out.push((i, i + w)),
             }
-            if end >= n {
-                break;
-            }
-            start += MASK_TILE_STEP;
         }
     }
-    tiles
+    out.into_iter().map(|(a, b)| if rev { (end - b + 1, end - a) } else { (start + a + 1, start + b) }).collect()
+}
+
+//the parts of a relative's LCB that a genome carries at >= identity, the LCB aligned as in kore estimate
+fn carried(aligner: &Aligner<Built>, lcb: &FastaRecord, identity: f64) -> Vec<(usize, usize)> {
+    let mappings = aligner.map(&lcb.seq, true, false, None, None, None).unwrap_or_else(|e| {
+        error!("minimap2 failed to map {}: {}", lcb.id(), e);
+        std::process::exit(1);
+    });
+    mappings.iter()
+        .filter(|m| m.block_len >= MIN_ALN_LEN && 100.0 * m.match_len as f64 / m.block_len as f64 >= MIN_ALN_IDENTITY)
+        .flat_map(|m| {
+            let cs = m.alignment.as_ref().and_then(|a| a.cs.as_ref()).expect("minimap2 returned no cs string");
+            identical_windows(cs, m.query_start as usize, m.query_end as usize, m.strand == Strand::Reverse, identity)
+        }).collect()
 }
 
 fn mask_genomes(genomes: &[String], max: usize, seed: u64) -> Vec<String> {
@@ -334,6 +301,11 @@ struct Sp {
     genomes: Vec<String>,
     core: Vec<FastaRecord>,
     core_sum: String,
+}
+
+//what a species' mask depends on besides its relatives' cores: a change means mapping all of them again
+fn mask_settings(s: &Sp, n_mask_genomes: usize, mask_identity: f64) -> String {
+    format!("{}:{}:{}:core{}", checksum(&s.dir.join(SPECIES_GENOMES)), n_mask_genomes, mask_identity, MASK_WINDOW)
 }
 
 pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity: f64, seed: u64) {
@@ -357,25 +329,6 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
     info!("Aggregating {} species cores into {}", sps.len(), db.display());
     fs::create_dir_all(db.join(DB_MASKS_DIR)).unwrap();
 
-    //aggregate.fasta and its index
-    let mut fasta = BufWriter::new(File::create(db.join(AGGREGATE_FASTA)).unwrap());
-    for s in &sps {
-        for lcb in &s.core {
-            writeln!(fasta, ">{}{}{}", s.name, DB_SEP, lcb.id()).unwrap();
-            for chunk in lcb.seq.chunks(80) {
-                fasta.write_all(chunk).unwrap();
-                fasta.write_all(b"\n").unwrap();
-            }
-        }
-    }
-    fasta.flush().unwrap();
-    drop(fasta);
-    Aligner::builder().asm20().with_index_threads(threads)
-        .with_index(db.join(AGGREGATE_FASTA), Some(db.join(AGGREGATE_INDEX).to_str().unwrap()))
-        .unwrap_or_else(|e| { error!("Unable to build the aggregate index: {}", e); std::process::exit(1); });
-    info!("Wrote {} and {} ({} LCBs, {} bp)", AGGREGATE_FASTA, AGGREGATE_INDEX, sps.iter().map(|s| s.core.len()).sum::<usize>(),
-          sps.iter().map(|s| s.core.iter().map(|l| l.seq.len()).sum::<usize>()).sum::<usize>());
-
     //masks: which relatives each species needs mapped (new, or core changed); the rest is kept from the last run
     let relatives: Vec<Vec<usize>> = (0..sps.len()).map(|i| (0..sps.len())
         .filter(|&o| o != i && group(&sps[o]) == group(&sps[i])).collect()).collect();
@@ -385,7 +338,7 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
         let rel_file = db.join(DB_MASKS_DIR).join(format!("{}{}", s.name, MASK_RELATIVES_SUFFIX));
         let previous: HashMap<String, String> = fs::read_to_string(&rel_file).unwrap_or_default().lines()
             .filter_map(|l| l.split_once('\t').map(|(a, b)| (a.to_string(), b.to_string()))).collect();
-        let own = format!("{}:{}:{}:tiles{}/{}", checksum(&s.dir.join(SPECIES_GENOMES)), n_mask_genomes, mask_identity, MASK_TILE, MASK_TILE_STEP);
+        let own = mask_settings(s, n_mask_genomes, mask_identity);
         let same_self = previous.get("self") == Some(&own);
         //relatives whose mask rows are still valid: same own genomes and settings, same relative core
         let valid: HashSet<&str> = relatives[i].iter()
@@ -395,15 +348,15 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
         kept.push(old.into_iter().filter(|(lcb, _)| lcb.split(DB_SEP).next().is_some_and(|r| valid.contains(r))).collect());
         todo.push(relatives[i].iter().copied().filter(|&r| !valid.contains(sps[r].name.as_str())).collect());
     }
-    let jobs: Vec<(usize, String)> = (0..sps.len()).filter(|&i| !todo[i].is_empty())
-        .flat_map(|i| mask_genomes(&sps[i].genomes, n_mask_genomes, seed).into_iter().map(move |g| (i, g))).collect();
+    //one genome of every species, then a second of every species, ...: LCBs the first genomes mask in full are then skipped
+    let mut ranked: Vec<(usize, usize, String)> = (0..sps.len()).filter(|&i| !todo[i].is_empty())
+        .flat_map(|i| mask_genomes(&sps[i].genomes, n_mask_genomes, seed).into_iter().enumerate().map(move |(k, g)| (k, i, g))).collect();
+    ranked.sort();
+    let jobs: Vec<(usize, String)> = ranked.into_iter().map(|(_, i, g)| (i, g)).collect();
     info!("Masks: {} species with relatives, {} need (re)mapping: {} genome x relative-set jobs",
           relatives.iter().filter(|r| !r.is_empty()).count(), todo.iter().filter(|t| !t.is_empty()).count(), jobs.len());
 
     let masks: Mutex<Vec<HashMap<String, Vec<(usize, usize)>>>> = Mutex::new(kept);
-    //one aggregate index shared by every thread: tiles are mapped exactly as kore estimate maps contigs
-    let agg = if jobs.is_empty() { None } else { Some(aggregate_aligner(&db.join(AGGREGATE_INDEX), threads)) };
-    let species_index: HashMap<String, usize> = sps.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     thread::scope(|s| {
@@ -414,18 +367,27 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
                     break;
                 }
                 let (i, genome) = &jobs[j];
-                let tiles = tile_genome(&read_fasta(Path::new(genome)));
-                let rel: HashSet<usize> = todo[*i].iter().copied().collect();
-                let mut local: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-                for h in map_to_aggregate(agg.as_ref().unwrap(), &tiles, &species_index) {
-                    if rel.contains(&h.species) && h.identity() >= mask_identity {
-                        local.entry(h.lcb).or_default().push((h.lcb_start, h.lcb_end));
+                let aligner = crate::estimate::build_aligner(genome, 1);
+                let mut local: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+                for &r in &todo[*i] {
+                    let names: Vec<String> = sps[r].core.iter().map(|l| format!("{}{}{}", sps[r].name, DB_SEP, l.id())).collect();
+                    let full: Vec<bool> = {
+                        let m = masks.lock().unwrap();
+                        sps[r].core.iter().zip(&names).map(|(l, n)| m[*i].get(n).is_some_and(|iv| iv[..] == [(1, l.seq.len())])).collect()
+                    };
+                    for ((lcb, name), full) in sps[r].core.iter().zip(names).zip(full) {
+                        if !full {
+                            local.push((name, carried(&aligner, lcb, mask_identity)));
+                        }
                     }
                 }
                 let mut m = masks.lock().unwrap();
-                for (lcb, iv) in local {
-                    m[*i].entry(lcb).or_default().extend(iv);
+                for (lcb, iv) in local.into_iter().filter(|(_, iv)| !iv.is_empty()) {
+                    let all = m[*i].entry(lcb).or_default();
+                    all.extend(iv);
+                    *all = merge_intervals(all);
                 }
+                drop(m);
                 let d = done.fetch_add(1, Ordering::SeqCst) + 1;
                 if d % 200 == 0 || d == jobs.len() {
                     info!("Masks: {}/{} genomes", d, jobs.len());
@@ -454,8 +416,7 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
             }
         }
         w.flush().unwrap();
-        let mut rel = format!("self\t{}:{}:{}:tiles{}/{}\n", checksum(&s.dir.join(SPECIES_GENOMES)), n_mask_genomes, mask_identity,
-                              MASK_TILE, MASK_TILE_STEP);
+        let mut rel = format!("self\t{}\n", mask_settings(s, n_mask_genomes, mask_identity));
         for &r in &relatives[i] {
             rel.push_str(&format!("{}\t{}\n", sps[r].name, sps[r].core_sum));
         }
@@ -488,4 +449,25 @@ pub fn aggregate(db: &Path, threads: usize, n_mask_genomes: usize, mask_identity
         std::process::exit(1);
     });
     info!("Wrote {} ({} hashes)", SKETCH_FILE, sketch.hashes.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_find_identical_stretch_in_divergent_alignment() {
+        //500 identical bases, then 500 at 90 %: 95 % overall, masked only up to where a window falls below 95 %
+        let cs = format!(":500{}", "*ag:9".repeat(50));
+        assert_eq!(identical_windows(&cs, 0, 1000, false, 95.0), vec![(1, 620)]);
+        assert_eq!(identical_windows(&cs, 0, 1000, true, 95.0), vec![(381, 1000)]);
+        assert_eq!(identical_windows(&cs, 100, 1100, false, 95.0), vec![(101, 720)]);
+    }
+
+    #[test]
+    fn windows_count_gaps() {
+        assert_eq!(identical_windows(":200", 0, 200, false, 95.0), vec![(1, 200)]); //shorter than the window
+        assert!(identical_windows(&format!(":100-{}:100", "a".repeat(20)), 0, 200, false, 95.0).is_empty());
+        assert!(identical_windows(&format!(":100+{}:100", "a".repeat(20)), 0, 220, false, 95.0).is_empty());
+    }
 }

@@ -23,7 +23,7 @@ For each species, *kore* builds a core genome using Parsnp2. The core DNA sequen
 
 To estimate, *kore* first detects the species of each assembly from the database, then aligns that species' core to the assembly. Completeness is the percent of the core found in the assembly. Contamination is the sum of two parts:
 - **same species** -- the percent of the core found more than once (e.g. a second strain)
-- **other species** -- the core of each other species in the database found in the assembly, leaving out the sequence that genomes of the assembly's own species also carry (masks)
+- **other species** -- the core of each other species in the database found in the assembly that is not part of the primary species' core and not masked. 
 
 ## Some notes before running
 If you are working with rare genomes that have less sampled diversity (think biodiversity studies), then *kore* may not support the genomes you are working with. In this case, we suggest either 1) building or updating a database with complete assemblies for that species, if available, or 2) using other tools (although note that these estimates will suffer from the same biases as shown in our paper).
@@ -125,7 +125,7 @@ Run `kore build --help` or `kore estimate --help` for every parameter. The defau
 ```
 kore_db/
   species.tsv          one row per species: GTDB lineage, core size, genome size, masks
-  aggregate.fasta/.mmi every core together (species detection and contamination)
+  cores.sketch         k-mer sketch of every core (finds the candidate species of an assembly)
   masks/               per species, the parts of its relatives' cores its own genomes carry
   cores/<species>/     core.fasta, core_lcbs.tsv, genomes.txt, info.tsv, calibration.tsv, kore.log
 ```
